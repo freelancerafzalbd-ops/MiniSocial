@@ -1,0 +1,480 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL HARDENED HELPERS ---
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isSignedIn() { return request.auth != null; }
+    function isOwner(userId) { return isSignedIn() && request.auth.uid == userId; }
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function isAdmin() {
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        ('email_verified' in request.auth.token &&
+         request.auth.token.email_verified == true &&
+         'email' in request.auth.token &&
+         request.auth.token.email == 'afzalbd181@gmail.com')
+      );
+    }
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+    function isNonNegNumber(val) {
+      return (val is int || val is float) && val >= 0 && val <= 10000000;
+    }
+
+    // --- VALIDATION BLUEPRINTS ---
+    function isValidUserAccount(data, userId) {
+      return data.userId == userId &&
+        isBoundedString(data.displayName, 1, 80) &&
+        isBoundedString(data.email, 3, 120) &&
+        isOptionalString(data, 'photoUrl', 1000) &&
+        isOptionalString(data, 'bio', 300) &&
+        isBoundedString(data.referralCode, 4, 24) &&
+        isOptionalString(data, 'referredBy', 128) &&
+        data.accountLevel is int && data.accountLevel >= 1 && data.accountLevel <= 100 &&
+        (data.role == 'USER' || data.role == 'ADMIN') &&
+        (!('checkInStreak' in data) || (data.checkInStreak is int && data.checkInStreak >= 0 && data.checkInStreak <= 3650)) &&
+        isOptionalString(data, 'lastCheckInDate', 20) &&
+        (!('followersCount' in data) || (data.followersCount is int && data.followersCount >= 0)) &&
+        (!('followingCount' in data) || (data.followingCount is int && data.followingCount >= 0)) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidPublicProfile(data, userId) {
+      return data.userId == userId &&
+        isBoundedString(data.displayName, 1, 80) &&
+        isOptionalString(data, 'photoUrl', 1000) &&
+        isOptionalString(data, 'bio', 300) &&
+        data.accountLevel is int && data.accountLevel >= 1 && data.accountLevel <= 100 &&
+        (!('followersCount' in data) || (data.followersCount is int && data.followersCount >= 0)) &&
+        (!('followingCount' in data) || (data.followingCount is int && data.followingCount >= 0)) &&
+        (!('verified' in data) || data.verified is bool) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidWallet(data, userId) {
+      return data.userId == userId &&
+        isNonNegNumber(data.availableBalance) &&
+        isNonNegNumber(data.pendingBalance) &&
+        isNonNegNumber(data.totalEarnings) &&
+        isNonNegNumber(data.todayEarnings) &&
+        isNonNegNumber(data.totalWithdrawn) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidTransaction(data, userId) {
+      return data.userId == userId &&
+        isBoundedString(data.type, 2, 40) &&
+        (data.direction == 'CREDIT' || data.direction == 'DEBIT') &&
+        (data.amount is int || data.amount is float) && data.amount > 0 && data.amount <= 1000000 &&
+        (data.status == 'COMPLETED' || data.status == 'PENDING' || data.status == 'REJECTED') &&
+        isBoundedString(data.title, 1, 140) &&
+        isOptionalString(data, 'channelId', 64) &&
+        isOptionalString(data, 'referenceId', 128) &&
+        isValidTimestamp(data.createdAt);
+    }
+
+    function isValidDepositOrWithdrawal(data, userId) {
+      return data.userId == userId &&
+        isBoundedString(data.method, 2, 40) &&
+        isBoundedString(data.accountRef, 3, 160) &&
+        (data.amount is int || data.amount is float) && data.amount > 0 && data.amount <= 1000000 &&
+        (data.status == 'PENDING' || data.status == 'APPROVED' || data.status == 'REJECTED') &&
+        isOptionalString(data, 'txReference', 160) &&
+        isOptionalString(data, 'note', 300) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidEarningChannel(data) {
+      return isBoundedString(data.title, 2, 80) &&
+        isBoundedString(data.description, 2, 300) &&
+        isBoundedString(data.category, 2, 40) &&
+        data.enabled is bool &&
+        isNonNegNumber(data.rewardAmount) &&
+        data.dailyLimit is int && data.dailyLimit >= 0 && data.dailyLimit <= 1000 &&
+        data.minLevel is int && data.minLevel >= 1 && data.minLevel <= 100 &&
+        data.requiresApproval is bool &&
+        data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 200 &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidPost(data) {
+      return isBoundedString(data.authorId, 1, 128) &&
+        isBoundedString(data.authorName, 1, 80) &&
+        isOptionalString(data, 'authorPhotoUrl', 1000) &&
+        isBoundedString(data.text, 0, 2000) &&
+        (!('mediaUris' in data) || (data.mediaUris is list && data.mediaUris.size() <= 6 && (data.mediaUris.size() == 0 || data.mediaUris[0] is string))) &&
+        (data.mediaType == 'NONE' || data.mediaType == 'IMAGE' || data.mediaType == 'VIDEO') &&
+        data.likesCount is int && data.likesCount >= 0 &&
+        data.commentsCount is int && data.commentsCount >= 0 &&
+        data.sharesCount is int && data.sharesCount >= 0 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidComment(data) {
+      return isBoundedString(data.authorId, 1, 128) &&
+        isBoundedString(data.authorName, 1, 80) &&
+        isOptionalString(data, 'authorPhotoUrl', 1000) &&
+        isBoundedString(data.text, 1, 800) &&
+        isOptionalString(data, 'parentCommentId', 128) &&
+        data.likesCount is int && data.likesCount >= 0 &&
+        isValidTimestamp(data.createdAt);
+    }
+
+    function isValidStory(data) {
+      return isBoundedString(data.authorId, 1, 128) &&
+        isBoundedString(data.authorName, 1, 80) &&
+        isOptionalString(data, 'authorPhotoUrl', 1000) &&
+        isOptionalString(data, 'caption', 300) &&
+        (data.mediaType == 'IMAGE' || data.mediaType == 'VIDEO' || data.mediaType == 'TEXT') &&
+        isOptionalString(data, 'mediaUri', 1500) &&
+        isOptionalString(data, 'bgHex', 16) &&
+        data.viewsCount is int && data.viewsCount >= 0 &&
+        data.reactionsCount is int && data.reactionsCount >= 0 &&
+        data.expiresAt is timestamp &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidSubmission(data) {
+      return isBoundedString(data.userId, 1, 128) &&
+        isBoundedString(data.userName, 1, 80) &&
+        isBoundedString(data.category, 2, 40) &&
+        isBoundedString(data.targetId, 1, 128) &&
+        isBoundedString(data.targetTitle, 1, 120) &&
+        isOptionalString(data, 'proofText', 1000) &&
+        isOptionalString(data, 'proofUri', 1500) &&
+        isNonNegNumber(data.rewardAmount) &&
+        (data.status == 'PENDING' || data.status == 'APPROVED' || data.status == 'REJECTED') &&
+        isOptionalString(data, 'adminNote', 300) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidTicket(data) {
+      return isBoundedString(data.userId, 1, 128) &&
+        isBoundedString(data.userName, 1, 80) &&
+        isBoundedString(data.subject, 2, 120) &&
+        isBoundedString(data.message, 5, 1500) &&
+        (data.status == 'OPEN' || data.status == 'ANSWERED' || data.status == 'CLOSED') &&
+        isOptionalString(data, 'adminReply', 1000) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    // --- ADMINS ---
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && isValidId(adminUid) && (request.auth.uid == adminUid || isAdmin());
+      allow list: if isAdmin();
+      allow write: if isAdmin();
+    }
+
+    // --- PRIVATE USERS ---
+    match /users/{userId} {
+      allow get: if (isOwner(userId) || isAdmin()) && isValidId(userId);
+      allow list: if isAdmin();
+      allow create: if isOwner(userId) && isValidId(userId) &&
+        incoming().keys().hasAll(['userId', 'displayName', 'email', 'referralCode', 'accountLevel', 'role', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'displayName', 'email', 'photoUrl', 'bio', 'referralCode', 'referredBy', 'accountLevel', 'role', 'checkInStreak', 'lastCheckInDate', 'followersCount', 'followingCount', 'createdAt', 'updatedAt']) &&
+        (incoming().role == 'USER' || isAdmin()) &&
+        isValidUserAccount(incoming(), userId);
+      allow update: if isSignedIn() && isValidId(userId) && isValidUserAccount(incoming(), userId) && (
+        isAdmin() || (
+          isOwner(userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().role == existing().role &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'bio', 'checkInStreak', 'lastCheckInDate', 'followersCount', 'followingCount', 'accountLevel', 'referredBy', 'updatedAt'])
+        )
+      );
+      allow delete: if isAdmin() && isValidId(userId);
+
+      // Wallet subcollection
+      match /wallet/{walletDocId} {
+        allow get, list: if isOwner(userId) || isAdmin();
+        allow create: if (isOwner(userId) || isAdmin()) && isValidId(walletDocId) &&
+          isValidWallet(incoming(), userId) &&
+          incoming().keys().hasAll(['userId', 'availableBalance', 'pendingBalance', 'totalEarnings', 'todayEarnings', 'totalWithdrawn', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'availableBalance', 'pendingBalance', 'totalEarnings', 'todayEarnings', 'totalWithdrawn', 'updatedAt']);
+        allow update: if isSignedIn() && isValidId(walletDocId) && isValidWallet(incoming(), userId) && (
+          isAdmin() || (
+            isOwner(userId) &&
+            incoming().userId == existing().userId &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['availableBalance', 'pendingBalance', 'totalEarnings', 'todayEarnings', 'totalWithdrawn', 'updatedAt'])
+          )
+        );
+        allow delete: if false;
+      }
+
+      // Immutable wallet transaction ledger
+      match /transactions/{txId} {
+        allow get, list: if isOwner(userId) || isAdmin();
+        allow create: if (isOwner(userId) || isAdmin()) && isValidId(txId) &&
+          isValidTransaction(incoming(), userId) &&
+          incoming().keys().hasAll(['userId', 'type', 'direction', 'amount', 'status', 'title', 'createdAt']) &&
+          incoming().keys().hasOnly(['userId', 'type', 'direction', 'amount', 'status', 'title', 'channelId', 'referenceId', 'createdAt']);
+        allow update: if isAdmin() && isValidId(txId) && isValidTransaction(incoming(), userId);
+        allow delete: if false;
+      }
+
+      // Deposits
+      match /deposits/{depositId} {
+        allow get, list: if isOwner(userId) || isAdmin();
+        allow create: if isOwner(userId) && isValidId(depositId) &&
+          incoming().status == 'PENDING' &&
+          isValidDepositOrWithdrawal(incoming(), userId);
+        allow update: if isAdmin() && isValidId(depositId) && isValidDepositOrWithdrawal(incoming(), userId);
+        allow delete: if false;
+      }
+
+      // Withdrawals
+      match /withdrawals/{withdrawalId} {
+        allow get, list: if isOwner(userId) || isAdmin();
+        allow create: if isOwner(userId) && isValidId(withdrawalId) &&
+          incoming().status == 'PENDING' &&
+          isValidDepositOrWithdrawal(incoming(), userId);
+        allow update: if isAdmin() && isValidId(withdrawalId) && isValidDepositOrWithdrawal(incoming(), userId);
+        allow delete: if false;
+      }
+
+      // Daily check-ins (duplicate prevention: create-only keyed by date)
+      match /checkins/{dateKey} {
+        allow get, list: if isOwner(userId) || isAdmin();
+        allow create: if isOwner(userId) && isValidId(dateKey) &&
+          incoming().userId == userId &&
+          isBoundedString(incoming().dateKey, 8, 20) &&
+          incoming().dayNumber is int && incoming().dayNumber >= 1 && incoming().dayNumber <= 3650 &&
+          isNonNegNumber(incoming().rewardAmount) &&
+          isValidTimestamp(incoming().createdAt);
+        allow update, delete: if false;
+      }
+
+      // Completed task records (duplicate protection)
+      match /task_completions/{completionId} {
+        allow get, list: if isOwner(userId) || isAdmin();
+        allow create: if isOwner(userId) && isValidId(completionId) &&
+          incoming().userId == userId &&
+          isBoundedString(incoming().category, 2, 40) &&
+          isBoundedString(incoming().targetId, 1, 128) &&
+          isBoundedString(incoming().dateKey, 8, 20) &&
+          isNonNegNumber(incoming().rewardAmount) &&
+          (incoming().status == 'PENDING' || incoming().status == 'APPROVED' || incoming().status == 'REJECTED') &&
+          isValidTimestamp(incoming().createdAt);
+        allow update: if isAdmin() && isValidId(completionId);
+        allow delete: if false;
+      }
+
+      // Follows
+      match /follows/{targetUid} {
+        allow get, list: if isOwner(userId) || isAdmin();
+        allow create: if isOwner(userId) && isValidId(targetUid) && targetUid != userId &&
+          incoming().followerId == userId &&
+          incoming().targetUid == targetUid &&
+          isValidTimestamp(incoming().createdAt);
+        allow delete: if isOwner(userId) && isValidId(targetUid);
+        allow update: if false;
+      }
+
+      // Notifications
+      match /notifications/{notifId} {
+        allow get, list: if isOwner(userId) || isAdmin();
+        allow create: if (isOwner(userId) || isAdmin()) && isValidId(notifId) &&
+          incoming().userId == userId &&
+          isBoundedString(incoming().title, 1, 100) &&
+          isBoundedString(incoming().body, 1, 300) &&
+          incoming().read is bool &&
+          isValidTimestamp(incoming().createdAt);
+        allow update: if isOwner(userId) && isValidId(notifId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+        allow delete: if isOwner(userId) || isAdmin();
+      }
+    }
+
+    // --- PUBLIC PROFILES (Split PII-free) ---
+    match /public_profiles/{userId} {
+      allow get, list: if isSignedIn();
+      allow create: if (isOwner(userId) || isAdmin()) && isValidId(userId) &&
+        isValidPublicProfile(incoming(), userId);
+      allow update: if isSignedIn() && isValidId(userId) && isValidPublicProfile(incoming(), userId) && (
+        isAdmin() ||
+        (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'bio', 'accountLevel', 'followersCount', 'followingCount', 'updatedAt'])) ||
+        (incoming().diff(existing()).affectedKeys().hasOnly(['followersCount', 'updatedAt']))
+      );
+      allow delete: if isAdmin();
+    }
+
+    // --- CONFIGURABLE PLATFORM COLLECTIONS ---
+    match /earning_channels/{channelId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if isAdmin() && isValidId(channelId) && isValidEarningChannel(incoming());
+      allow delete: if isAdmin() && isValidId(channelId);
+    }
+
+    match /micro_jobs/{jobId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if isAdmin() && isValidId(jobId) &&
+        isBoundedString(incoming().title, 2, 120) &&
+        isNonNegNumber(incoming().rewardAmount);
+      allow delete: if isAdmin() && isValidId(jobId);
+    }
+
+    match /ptc_ads/{adId} {
+      allow get, list: if isSignedIn();
+      allow create: if (isAdmin() || (isSignedIn() && incoming().advertiserId == request.auth.uid && incoming().status == 'PENDING')) &&
+        isValidId(adId) &&
+        isBoundedString(incoming().title, 2, 120) &&
+        isNonNegNumber(incoming().rewardAmount);
+      allow update, delete: if isAdmin() && isValidId(adId);
+    }
+
+    match /short_links/{linkId} {
+      allow get, list: if isSignedIn();
+      allow create, update, delete: if isAdmin() && isValidId(linkId);
+    }
+
+    match /surveys/{surveyId} {
+      allow get, list: if isSignedIn();
+      allow create, update, delete: if isAdmin() && isValidId(surveyId);
+    }
+
+    match /social_tasks/{taskId} {
+      allow get, list: if isSignedIn();
+      allow create, update, delete: if isAdmin() && isValidId(taskId);
+    }
+
+    match /payment_methods/{methodId} {
+      allow get, list: if isSignedIn();
+      allow create, update, delete: if isAdmin() && isValidId(methodId);
+    }
+
+    match /announcements/{announcementId} {
+      allow get, list: if isSignedIn();
+      allow create, update, delete: if isAdmin() && isValidId(announcementId);
+    }
+
+    // --- ADMIN REVIEW QUEUE (Submissions) ---
+    match /submissions/{submissionId} {
+      allow get: if isSignedIn() && isValidId(submissionId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && isValidId(submissionId) &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'PENDING' &&
+        isValidSubmission(incoming());
+      allow update: if isAdmin() && isValidId(submissionId) && isValidSubmission(incoming());
+      allow delete: if isAdmin() && isValidId(submissionId);
+    }
+
+    // --- REFERRALS ---
+    match /referrals/{referralId} {
+      allow get, list: if isSignedIn() && (existing().referrerId == request.auth.uid || existing().referredUserId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && isValidId(referralId) &&
+        incoming().referredUserId == request.auth.uid &&
+        incoming().referrerId != request.auth.uid &&
+        isBoundedString(incoming().referralCode, 4, 24) &&
+        isNonNegNumber(incoming().commissionAmount) &&
+        isValidTimestamp(incoming().createdAt);
+      allow update, delete: if isAdmin() && isValidId(referralId);
+    }
+
+    // --- SOCIAL FEED POSTS ---
+    match /posts/{postId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() && isValidId(postId) &&
+        incoming().authorId == request.auth.uid &&
+        incoming().likesCount == 0 &&
+        incoming().commentsCount == 0 &&
+        incoming().sharesCount == 0 &&
+        isValidPost(incoming());
+      allow update: if isSignedIn() && isValidId(postId) && isValidPost(incoming()) && (
+        isAdmin() ||
+        (existing().authorId == request.auth.uid &&
+         incoming().authorId == existing().authorId &&
+         incoming().createdAt == existing().createdAt &&
+         incoming().diff(existing()).affectedKeys().hasOnly(['text', 'mediaUris', 'mediaType', 'likesCount', 'commentsCount', 'sharesCount', 'updatedAt'])) ||
+        (incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'commentsCount', 'sharesCount', 'updatedAt']) &&
+         incoming().authorId == existing().authorId &&
+         incoming().createdAt == existing().createdAt)
+      );
+      allow delete: if isSignedIn() && isValidId(postId) && (existing().authorId == request.auth.uid || isAdmin());
+
+      match /comments/{commentId} {
+        allow get, list: if isSignedIn();
+        allow create: if isSignedIn() && isValidId(commentId) &&
+          incoming().authorId == request.auth.uid &&
+          isValidComment(incoming());
+        allow update: if isSignedIn() && isValidId(commentId) && isValidComment(incoming()) && (
+          isAdmin() ||
+          (existing().authorId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'likesCount'])) ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['likesCount']))
+        );
+        allow delete: if isSignedIn() && isValidId(commentId) && (existing().authorId == request.auth.uid || isAdmin());
+      }
+
+      match /likes/{userId} {
+        allow get, list: if isSignedIn();
+        allow create: if isOwner(userId) && isValidId(userId) &&
+          incoming().userId == userId &&
+          isValidTimestamp(incoming().createdAt);
+        allow delete: if isOwner(userId) && isValidId(userId);
+        allow update: if false;
+      }
+    }
+
+    // --- 24-HOUR STORIES ---
+    match /stories/{storyId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() && isValidId(storyId) &&
+        incoming().authorId == request.auth.uid &&
+        incoming().viewsCount == 0 &&
+        incoming().reactionsCount == 0 &&
+        isValidStory(incoming());
+      allow update: if isSignedIn() && isValidId(storyId) && isValidStory(incoming()) && (
+        isAdmin() ||
+        (incoming().diff(existing()).affectedKeys().hasOnly(['viewsCount', 'reactionsCount', 'updatedAt']) &&
+         incoming().authorId == existing().authorId &&
+         incoming().createdAt == existing().createdAt)
+      );
+      allow delete: if isSignedIn() && isValidId(storyId) && (existing().authorId == request.auth.uid || isAdmin());
+    }
+
+    // --- SUPPORT TICKETS ---
+    match /support_tickets/{ticketId} {
+      allow get: if isSignedIn() && isValidId(ticketId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && isValidId(ticketId) &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'OPEN' &&
+        isValidTicket(incoming());
+      allow update: if isAdmin() && isValidId(ticketId) && isValidTicket(incoming());
+      allow delete: if isAdmin() && isValidId(ticketId);
+    }
+
+    // --- AUDIT LOGS ---
+    match /audit_logs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isSignedIn() && isValidId(logId) &&
+        incoming().actorId == request.auth.uid &&
+        isBoundedString(incoming().action, 2, 120) &&
+        isOptionalString(incoming(), 'detail', 400) &&
+        isValidTimestamp(incoming().createdAt);
+      allow update, delete: if false;
+    }
+  }
+}

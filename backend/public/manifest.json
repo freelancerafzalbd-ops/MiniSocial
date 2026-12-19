@@ -1,0 +1,16 @@
+{
+  "name": "MiniSocial — Social Earning Platform",
+  "short_name": "MiniSocial",
+  "description": "Earn across 15 channels, share moments, and withdraw securely.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#101114",
+  "theme_color": "#FF334F",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "name": "MiniSocial",
+  "description": "Social earning platform with a modern dark mobile feed, 15 earning channels, wallet ledger, referrals, and admin controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
